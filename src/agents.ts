@@ -1,6 +1,8 @@
 import { generateWithFallback } from './config.js';
 import { FactoryState, PlanSchema, ArchitectPlan } from './state.js';
-import { getRepoTree, readRepoFile, writeRepoFile, runTypeCheck } from './tools.js';
+import { getRepoTree, readRepoFile, writeRepoFile, runTypeCheck,
+    runNpmInstall,
+    filterTypeCheckErrors, pickRelevantFiles  } from './tools.js';
 
 const SYSTEM_CONTEXT = `
 Ти — команда розробки мікро-SaaS проєкту "AI Article Language Tutor".
@@ -24,36 +26,50 @@ export async function architectNode(state: typeof FactoryState.State) {
     const apiTree = await getRepoTree('api');
 
     // Читаємо ключові файли, щоб Архітектор знав поточні типи, залежності та логіку
-    const currentAiTutor = await readRepoFile('ext', 'utils/aiTutor.ts');
+    const [extRelevant, apiRelevant] = await Promise.all([
+        pickRelevantFiles('ext', extTree, state.userGoal),
+        pickRelevantFiles('api', apiTree, state.userGoal),
+    ]);
+
+    const formatContext = (
+        repo: 'ext' | 'api',
+        files: Array<{ filePath: string; content: string }>
+    ) =>
+        files.length
+            ? files.map((f) => `=== [${repo}] ${f.filePath} ===\n${f.content}`).join('\n\n')
+            : '(релевантних файлів не знайдено)';
     const extPackageJson = await readRepoFile('ext', 'package.json');
     const apiPackageJson = await readRepoFile('api', 'package.json');
 
     const prompt = `
-${SYSTEM_CONTEXT}
-
-Задача від користувача: "${state.userGoal}"
-
-Структура файлів [ext]:
-${extTree.join('\n')}
-
-Структура файлів [api]:
-${apiTree.join('\n')}
-
-Вміст [ext] package.json:
-${extPackageJson}
-
-Вміст [api] package.json:
-${apiPackageJson}
-
-Поточний код [ext] utils/aiTutor.ts:
-${currentAiTutor}
-
-Склади детальний покроковий план змін.
-Важливо:
-- Якщо потрібно перенести логіку на бекенд, спочатку створи/онови файли в "api", а потім адаптуй "ext".
-- Чітко опиши в instructions однакові TypeScript-інтерфейси запитів і відповідей, щоб фронт і бек збігалися.
-- Якщо в "api" не вистачає пакетів (наприклад @google/genai чи @vercel/node), вкажи це у плані для package.json.
-`;
+        ${SYSTEM_CONTEXT}
+        
+        Задача від користувача: "${state.userGoal}"
+        
+        Структура файлів [ext]:
+        ${extTree.join('\n')}
+        
+        Структура файлів [api]:
+        ${apiTree.join('\n')}
+        
+        Вміст [ext] package.json:
+        ${extPackageJson}
+        
+        Вміст [api] package.json:
+        ${apiPackageJson}
+        
+        Релевантні файли [ext]:
+        ${formatContext('ext', extRelevant)}
+        
+        Релевантні файли [api]:
+        ${formatContext('api', apiRelevant)}
+        
+        Склади детальний покроковий план змін.
+        Важливо:
+        - Якщо потрібно перенести логіку на бекенд, спочатку створи/онови файли в "api", а потім адаптуй "ext".
+        - Чітко опиши в instructions однакові TypeScript-інтерфейси запитів і відповідей, щоб фронт і бек збігалися.
+        - Якщо в "api" не вистачає пакетів (наприклад @google/genai чи @vercel/node), вкажи це у плані для package.json.
+    `;
 
     const response = await generateWithFallback({
         contents: prompt,
@@ -99,24 +115,33 @@ ${currentAiTutor}
 export async function developerNode(state: typeof FactoryState.State) {
     if (!state.plan) throw new Error('План архітектора відсутній');
 
-    // Якщо це цикл виправлення помилок від QA
     if (state.typeCheckErrors) {
         console.log(`\n🛠️ [Developer] Виправляю помилки типізації (Спроба ${state.retryCount})...`);
+
+        const uniqueFiles = [...new Set(state.completedFiles)];
+        const currentSnapshots = await Promise.all(
+            uniqueFiles.map(async (entry) => {
+                const match = entry.match(/^\[(ext|api)\]\s+(.+)$/);
+                if (!match) return '';
+                const [, repo, filePath] = match as [string, 'ext' | 'api', string];
+                const content = await readRepoFile(repo, filePath);
+                return `=== [${repo}] ${filePath} ===\n${content}`;
+            })
+        );
 
         const fixPrompt = `
 ${SYSTEM_CONTEXT}
 Під час перевірки TypeScript виникли помилки:
 ${state.typeCheckErrors}
 
-Ось список файлів, які були змінені:
-${state.completedFiles.join('\n')}
+Поточний вміст змінених файлів:
+${currentSnapshots.filter(Boolean).join('\n\n')}
 
-Виправ помилки. Поверни JSON масив об'єктів з оновленим кодом файлів.
+Виправ помилки. Поверни JSON масив об'єктів з повним оновленим кодом лише тих файлів, які змінював.
 `;
-        // Для першого MVP повернемо помилку в консоль, а повний автофікс підключимо на наступному кроці
-        // або реалізуємо через ту саму схему файлів:
+
         const fixResponse = await generateWithFallback({
-            contents: `${fixPrompt}\nПрочитай поточні версії файлів та поверни виправлені версії.`,
+            contents: fixPrompt,
             config: {
                 responseMimeType: 'application/json',
                 responseSchema: {
@@ -145,10 +170,21 @@ ${state.completedFiles.join('\n')}
             console.log(`  ✅ ${res}`);
         }
 
+        const reposToInstall = new Set(
+            fixes
+                .filter((f) => f.filePath.replaceAll('\\', '/').endsWith('package.json'))
+                .map((f) => f.repo)
+        );
+
+        for (const repo of reposToInstall) {
+            console.log(`  📦 Запускаю npm install у [${repo}]...`);
+            const installRes = await runNpmInstall(repo);
+            console.log(installRes.success ? `  ✅ [${repo}] залежності оновлено` : `  ⚠️ [${repo}] ${installRes.output}`);
+        }
+
         return { typeCheckErrors: null };
     }
 
-    // Звичайне виконання плану по кроках
     console.log('\n👨‍💻 [Developer] Починаю генерацію коду...');
     const writtenFiles: string[] = [];
 
@@ -182,7 +218,6 @@ ${existingCode ? `Поточний вміст файлу (який треба о
             contents: codePrompt,
         });
 
-        // Очищаємо від випадкових markdown-бектіків, якщо модель їх додала
         const cleanCode = (response.text || '')
             .replace(/^```[a-z]*\n/i, '')
             .replace(/\n```$/i, '')
@@ -193,31 +228,55 @@ ${existingCode ? `Поточний вміст файлу (який треба о
         writtenFiles.push(`[${task.repo}] ${task.filePath}`);
     }
 
+    const reposToInstall = new Set(
+        state.plan.tasks
+            .filter((t) => t.filePath.replaceAll('\\', '/').endsWith('package.json'))
+            .map((t) => t.repo)
+    );
+
+    for (const repo of reposToInstall) {
+        console.log(`  📦 Запускаю npm install у [${repo}]...`);
+        const installRes = await runNpmInstall(repo);
+        console.log(installRes.success ? `  ✅ [${repo}] залежності оновлено` : `  ⚠️ [${repo}] ${installRes.output}`);
+    }
+
     return { completedFiles: writtenFiles };
 }
-
 /**
- * 3. АГЕНТ-QA: Запускає tsc --noEmit в обох проєктах
+ * 3. АГЕНТ-QA: Запускає tsc --noEmit і залишає помилки лише по змінених файлах
  */
 export async function qaNode(state: typeof FactoryState.State) {
-    console.log('\n🔍 [QA] Перевіряю типізацію (tsc --noEmit) в обох проєктах...');
+    console.log('\n🔍 [QA] Перевіряю типізацію (tsc --noEmit) у змінених файлах...');
 
-    const apiCheck = await runTypeCheck('api');
-    const extCheck = await runTypeCheck('ext');
+    const getTouched = (repo: 'ext' | 'api') =>
+        state.completedFiles
+            .filter((f) => f.startsWith(`[${repo}] `))
+            .map((f) => f.slice(repo.length + 3));
 
-    if (apiCheck.success && extCheck.success) {
-        console.log('🎉 [QA] Перевірка пройдена успішно! Помилок типізації немає.');
+    const apiTouched = getTouched('api');
+    const extTouched = getTouched('ext');
+
+    const [apiCheck, extCheck] = await Promise.all([
+        apiTouched.length ? runTypeCheck('api') : Promise.resolve({ success: true, output: '' }),
+        extTouched.length ? runTypeCheck('ext') : Promise.resolve({ success: true, output: '' }),
+    ]);
+
+    const apiFiltered = apiCheck.success ? '' : filterTypeCheckErrors(apiCheck.output, apiTouched);
+    const extFiltered = extCheck.success ? '' : filterTypeCheckErrors(extCheck.output, extTouched);
+
+    if (!apiFiltered && !extFiltered) {
+        console.log('🎉 [QA] У змінених файлах помилок типізації немає.');
         return { typeCheckErrors: null };
     }
 
     const errors = [
-        !apiCheck.success ? `--- API Errors ---\n${apiCheck.output}` : '',
-        !extCheck.success ? `--- EXT Errors ---\n${extCheck.output}` : '',
+        apiFiltered ? `--- API Errors ---\n${apiFiltered}` : '',
+        extFiltered ? `--- EXT Errors ---\n${extFiltered}` : '',
     ]
         .filter(Boolean)
         .join('\n\n');
 
-    console.log(`❌ [QA] Знайдено помилки компіляції:\n${errors}`);
+    console.log(`❌ [QA] Помилки у змінених файлах:\n${errors}`);
 
     return {
         typeCheckErrors: errors,

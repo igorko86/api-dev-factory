@@ -138,3 +138,95 @@ export function filterTypeCheckErrors(output: string, touchedFiles: string[]): s
     return matched.join('\n').trim();
 }
 
+const CONTEXT_EXTENSIONS = new Set(['.ts', '.tsx', '.json']);
+const SKIP_CONTEXT_FILES = new Set(['package-lock.json', 'tsconfig.json']);
+
+export async function pickRelevantFiles(
+    target: RepoTarget,
+    tree: string[],
+    userGoal: string,
+    limit = 4
+): Promise<Array<{ filePath: string; content: string }>> {
+    const tokens = userGoal
+        .toLowerCase()
+        .split(/[^a-z0-9_./-]+/i)
+        .filter((t) => t.length >= 3);
+
+    const candidates = tree
+        .map((p) => p.replaceAll('\\', '/'))
+        .filter((p) => {
+            const ext = path.extname(p);
+            const base = path.basename(p);
+            return CONTEXT_EXTENSIONS.has(ext) && !SKIP_CONTEXT_FILES.has(base);
+        });
+
+    const scored = candidates
+        .map((filePath) => {
+            const lower = filePath.toLowerCase();
+            let score = 0;
+
+            for (const token of tokens) {
+                if (lower.includes(token)) score += 3;
+            }
+
+            if (lower.startsWith('api/')) score += 2;
+            if (lower.startsWith('utils/')) score += 2;
+            if (lower.endsWith('app.tsx')) score += 1;
+
+            return { filePath, score };
+        })
+        .filter((item) => item.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, limit);
+
+    const loaded = await Promise.all(
+        scored.map(async ({ filePath }) => {
+            const raw = await readRepoFile(target, filePath);
+            return {
+                filePath,
+                content: raw.slice(0, 4000),
+            };
+        })
+    );
+
+    return loaded;
+}
+
+import { execFile } from 'node:child_process';
+
+const execFileAsync = promisify(execFile);
+
+export async function commitTouchedFiles(
+    target: RepoTarget,
+    touchedFiles: string[],
+    message: string
+): Promise<{ committed: boolean; output: string }> {
+    if (!touchedFiles.length) {
+        return { committed: false, output: 'Немає файлів для коміту.' };
+    }
+
+    const baseDir = REPOS[target];
+    const uniquePaths = [...new Set(touchedFiles.map((f) => f.replaceAll('\\', '/')))];
+
+    try {
+        await execFileAsync('git', ['add', '--', ...uniquePaths], { cwd: baseDir });
+
+        const { stdout: staged } = await execFileAsync(
+            'git',
+            ['diff', '--cached', '--name-only'],
+            { cwd: baseDir }
+        );
+
+        if (!staged.trim()) {
+            return { committed: false, output: 'Змін для коміту немає.' };
+        }
+
+        const { stdout } = await execFileAsync('git', ['commit', '-m', message], { cwd: baseDir });
+        return { committed: true, output: stdout.trim() };
+    } catch (error: any) {
+        return {
+            committed: false,
+            output: `${error.stdout || ''}\n${error.stderr || error.message || ''}`.trim(),
+        };
+    }
+}

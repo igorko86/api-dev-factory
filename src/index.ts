@@ -3,6 +3,7 @@ import * as readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { FactoryState } from './state.js';
 import { architectNode, developerNode, qaNode } from './agents.js';
+import { commitTouchedFiles } from './tools.js';
 
 const MAX_RETRIES = 3;
 
@@ -10,17 +11,41 @@ const MAX_RETRIES = 3;
  * Умовний перехід (Conditional Edge) після перевірки QA:
  * Вирішує, чи повертати код на доопрацювання, чи завершувати роботу.
  */
-function shouldContinueAfterQA(state: typeof FactoryState.State): 'developer' | typeof END {
+function shouldContinueAfterQA(
+    state: typeof FactoryState.State
+): 'developer' | 'commit' | typeof END {
     if (!state.typeCheckErrors) {
-        return END;
+        return 'commit';
     }
 
     if (state.retryCount >= MAX_RETRIES) {
-        console.log(`\n⚠️ Досягнуто ліміт спроб (${MAX_RETRIES}). Зупиняю цикл автовиправлення.`);
+        console.log(`\n⚠️ Досягнуто ліміт спроб (${MAX_RETRIES}). Зупиняю цикл без коміту.`);
         return END;
     }
 
     return 'developer';
+}
+
+
+async function commitNode(state: typeof FactoryState.State) {
+    console.log('\n📦 [Commit] Фіксую зміни в Git...');
+
+    const getTouched = (repo: 'ext' | 'api') =>
+        state.completedFiles
+            .filter((f) => f.startsWith(`[${repo}] `))
+            .map((f) => f.slice(repo.length + 3));
+
+    const message = `feat(factory): ${state.userGoal.replace(/\s+/g, ' ').trim().slice(0, 60)}`;
+
+    for (const repo of ['api', 'ext'] as const) {
+        const files = getTouched(repo);
+        if (!files.length) continue;
+
+        const res = await commitTouchedFiles(repo, files, message);
+        console.log(`  [${repo}] ${res.committed ? '✅' : 'ℹ️'} ${res.output}`);
+    }
+
+    return {};
 }
 
 // 1. Будуємо граф агентів
@@ -28,10 +53,16 @@ const workflow = new StateGraph(FactoryState)
     .addNode('architect', architectNode)
     .addNode('developer', developerNode)
     .addNode('qa', qaNode)
+    .addNode('commit', commitNode)
     .addEdge(START, 'architect')
     .addEdge('architect', 'developer')
     .addEdge('developer', 'qa')
-    .addConditionalEdges('qa', shouldContinueAfterQA);
+    .addConditionalEdges('qa', shouldContinueAfterQA, {
+        developer: 'developer',
+        commit: 'commit',
+        [END]: END,
+    })
+    .addEdge('commit', END);
 
 // Додаємо MemorySaver, щоб граф міг ставати на паузу (interrupt) і продовжувати роботу
 const checkpointer = new MemorySaver();
