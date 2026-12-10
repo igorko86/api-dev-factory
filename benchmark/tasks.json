@@ -1,0 +1,30 @@
+[
+  {
+    "id": "ext-storage-clear",
+    "repo": "ext",
+    "goal": "Додай у utils/storage.ts функцію clearSavedWords для очищення словника",
+    "expectedFiles": ["[ext] utils/storage.ts"],
+    "maxRetries": 1
+  },
+  {
+    "id": "ext-storage-count",
+    "repo": "ext",
+    "goal": "Додай у utils/storage.ts функцію getSavedWordsCount, яка повертає кількість збережених слів",
+    "expectedFiles": ["[ext] utils/storage.ts"],
+    "maxRetries": 1
+  },
+  {
+    "id": "api-health-note",
+    "repo": "api",
+    "goal": "У api/ai.ts додай перевірку, щоб порожній articleText повертав 400 з поясненням",
+    "expectedFiles": ["[api] api/ai.ts"],
+    "maxRetries": 1
+  },
+  {
+    "id": "api-empty-article-no-hint",
+    "repo": "api",
+    "goal": "Не приймай порожню статтю при створенні уроку — повертай 400 з коротким поясненням",
+    "expectedFiles": ["[api] api/ai.ts"],
+    "maxRetries": 1
+  }
+]

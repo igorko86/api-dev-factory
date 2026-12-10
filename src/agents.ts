@@ -16,6 +16,18 @@ const SYSTEM_CONTEXT = `
 - Для Gemini API використовуємо офіційний SDK "@google/genai".
 `;
 
+function extractTokens(response: {
+    usageMetadata?: {
+        promptTokenCount?: number;
+        candidatesTokenCount?: number;
+    };
+}) {
+    return {
+        input: response.usageMetadata?.promptTokenCount ?? 0,
+        output: response.usageMetadata?.candidatesTokenCount ?? 0,
+    };
+}
+
 /**
  * 1. АГЕНТ-АРХІТЕКТОР: Аналізує репозиторії та створює JSON-план змін
  */
@@ -106,7 +118,7 @@ export async function architectNode(state: typeof FactoryState.State) {
         console.log(`  ${idx + 1}. [${t.repo.toUpperCase()}] ${t.action.toUpperCase()} -> ${t.filePath}`);
     });
 
-    return { plan: validatedPlan };
+    return { plan: validatedPlan, tokenUsage: extractTokens(response) };
 }
 
 /**
@@ -130,15 +142,15 @@ export async function developerNode(state: typeof FactoryState.State) {
         );
 
         const fixPrompt = `
-${SYSTEM_CONTEXT}
-Під час перевірки TypeScript виникли помилки:
-${state.typeCheckErrors}
-
-Поточний вміст змінених файлів:
-${currentSnapshots.filter(Boolean).join('\n\n')}
-
-Виправ помилки. Поверни JSON масив об'єктів з повним оновленим кодом лише тих файлів, які змінював.
-`;
+            ${SYSTEM_CONTEXT}
+            Під час перевірки TypeScript виникли помилки:
+            ${state.typeCheckErrors}
+            
+            Поточний вміст змінених файлів:
+            ${currentSnapshots.filter(Boolean).join('\n\n')}
+            
+            Виправ помилки. Поверни JSON масив об'єктів з повним оновленим кодом лише тих файлів, які змінював.
+        `;
 
         const fixResponse = await generateWithFallback({
             contents: fixPrompt,
@@ -182,12 +194,12 @@ ${currentSnapshots.filter(Boolean).join('\n\n')}
             console.log(installRes.success ? `  ✅ [${repo}] залежності оновлено` : `  ⚠️ [${repo}] ${installRes.output}`);
         }
 
-        return { typeCheckErrors: null };
+        return { typeCheckErrors: null, tokenUsage: extractTokens(fixResponse) };
     }
 
     console.log('\n👨‍💻 [Developer] Починаю генерацію коду...');
     const writtenFiles: string[] = [];
-
+    const batchTokens = { input: 0, output: 0 };
     for (const task of state.plan.tasks) {
         console.log(`  ⏳ Працюю над [${task.repo}] ${task.filePath}...`);
 
@@ -195,28 +207,31 @@ ${currentSnapshots.filter(Boolean).join('\n\n')}
             task.action === 'update' ? await readRepoFile(task.repo, task.filePath) : '';
 
         const codePrompt = `
-${SYSTEM_CONTEXT}
-
-Загальна архітектура фічі:
-${state.plan.architectureSummary}
-
-Твоє поточне завдання:
-Репозиторій: ${task.repo}
-Файл: ${task.filePath}
-Дія: ${task.action}
-Інструкції: ${task.instructions}
-
-${existingCode ? `Поточний вміст файлу (який треба оновити):\n\`\`\`typescript\n${existingCode}\n\`\`\`` : ''}
-
-Вимоги:
-- Поверни ТІЛЬКИ повний, готовий до роботи код цього файлу.
-- Не обгортай код у markdown-блоки (\`\`\`typescript ... \`\`\`), поверни чистий текст коду.
-- Переконайся, що всі імпорти та типи валідні.
-`;
+            ${SYSTEM_CONTEXT}
+            
+            Загальна архітектура фічі:
+            ${state.plan.architectureSummary}
+            
+            Твоє поточне завдання:
+            Репозиторій: ${task.repo}
+            Файл: ${task.filePath}
+            Дія: ${task.action}
+            Інструкції: ${task.instructions}
+            
+            ${existingCode ? `Поточний вміст файлу (який треба оновити):\n\`\`\`typescript\n${existingCode}\n\`\`\`` : ''}
+            
+            Вимоги:
+            - Поверни ТІЛЬКИ повний, готовий до роботи код цього файлу.
+            - Не обгортай код у markdown-блоки (\`\`\`typescript ... \`\`\`), поверни чистий текст коду.
+            - Переконайся, що всі імпорти та типи валідні.
+        `;
 
         const response = await generateWithFallback({
             contents: codePrompt,
         });
+        const used = extractTokens(response);
+        batchTokens.input += used.input;
+        batchTokens.output += used.output;
 
         const cleanCode = (response.text || '')
             .replace(/^```[a-z]*\n/i, '')
@@ -240,7 +255,7 @@ ${existingCode ? `Поточний вміст файлу (який треба о
         console.log(installRes.success ? `  ✅ [${repo}] залежності оновлено` : `  ⚠️ [${repo}] ${installRes.output}`);
     }
 
-    return { completedFiles: writtenFiles };
+    return { completedFiles: writtenFiles, tokenUsage: batchTokens, };
 }
 /**
  * 3. АГЕНТ-QA: Запускає tsc --noEmit і залишає помилки лише по змінених файлах

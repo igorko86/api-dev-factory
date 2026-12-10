@@ -37,4 +37,15 @@ export const FactoryState = Annotation.Root({
         reducer: (prev, next) => next,
         default: () => 0,
     }),
+    startedAt: Annotation<number>({
+        reducer: (_, next) => next,
+        default: () => Date.now(),
+    }),
+    tokenUsage: Annotation<{ input: number; output: number }>({
+        reducer: (prev, next) => ({
+            input: prev.input + next.input,
+            output: prev.output + next.output,
+        }),
+        default: () => ({ input: 0, output: 0 }),
+    }),
 });

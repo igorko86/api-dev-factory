@@ -3,7 +3,7 @@ import * as readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { FactoryState } from './state.js';
 import { architectNode, developerNode, qaNode } from './agents.js';
-import { commitTouchedFiles } from './tools.js';
+import {appendRunLog, commitTouchedFiles} from './tools.js';
 
 const MAX_RETRIES = 3;
 
@@ -85,28 +85,52 @@ async function runFactory() {
     }
 
     const config = { configurable: { thread_id: `task-${Date.now()}` } };
+    const startedAt = Date.now();
 
     console.log(`🚀 Запускаю AI Dev Factory...`);
     console.log(`🎯 Задача: ${userGoal}`);
 
-    // Крок 1: Запускаємо граф (він виконає architectNode і зупиниться перед developerNode)
-    await app.invoke({ userGoal }, config);
+    const pausedState = await app.invoke({ userGoal, startedAt }, config);
 
-    // Запитуємо підтвердження у користувача (Human-in-the-loop)
-    const rl = readline.createInterface({ input, output });
-    const answer = await rl.question(
-        '\n❓ Затверджуєте цей план і дозволяєте запис файлів на диск? (y/n): '
-    );
-    rl.close();
+    const autoApprove = process.env.FACTORY_AUTO_APPROVE === '1';
+    let answer = 'y';
+
+    if (!autoApprove) {
+        const rl = readline.createInterface({ input, output });
+        answer = await rl.question(
+            '\n❓ Затверджуєте цей план і дозволяєте запис файлів на диск? (y/n): '
+        );
+        rl.close();
+    }
 
     if (answer.trim().toLowerCase() !== 'y') {
         console.log('🛑 Виконання скасовано користувачем.');
+        await appendRunLog({
+            timestamp: new Date().toISOString(),
+            goal: userGoal,
+            durationMs: Date.now() - startedAt,
+            plannedFiles: (pausedState.plan?.tasks ?? []).map((t) => `[${t.repo}] ${t.filePath}`),
+            completedFiles: [],
+            retries: 0,
+            outcome: 'cancelled',
+            tokenUsage: pausedState.tokenUsage,
+        });
         process.exit(0);
     }
 
-    // Крок 2: Продовжуємо виконання графа з точки зупинки (передаємо null як вхідні дані)
     console.log('\n▶️ Продовжую роботу фабрики...');
-    await app.invoke(null, config);
+    const finalState = await app.invoke(null, config);
+
+    await appendRunLog({
+        timestamp: new Date().toISOString(),
+        goal: userGoal,
+        durationMs: Date.now() - (finalState.startedAt || startedAt),
+        plannedFiles: (finalState.plan?.tasks ?? []).map((t) => `[${t.repo}] ${t.filePath}`),
+        completedFiles: finalState.completedFiles,
+        retries: finalState.retryCount,
+        outcome: finalState.typeCheckErrors ? 'qa_failed' : 'committed',
+        tokenUsage: finalState.tokenUsage,
+    });
 
     console.log('\n🏁 Роботу фабрики завершено!');
 }

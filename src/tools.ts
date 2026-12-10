@@ -230,3 +230,19 @@ export async function commitTouchedFiles(
         };
     }
 }
+
+export interface RunLogEntry {
+    timestamp: string;
+    goal: string;
+    durationMs: number;
+    plannedFiles: string[];
+    completedFiles: string[];
+    retries: number;
+    outcome: 'committed' | 'qa_failed' | 'cancelled';
+    tokenUsage: { input: number; output: number };
+}
+
+export async function appendRunLog(entry: RunLogEntry): Promise<void> {
+    const logPath = path.resolve(process.cwd(), 'runs.jsonl');
+    await fs.appendFile(logPath, `${JSON.stringify(entry)}\n`, 'utf-8');
+}
